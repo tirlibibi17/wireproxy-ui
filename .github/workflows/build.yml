@@ -48,6 +48,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
+      - name: Install Vivaldi
+        # If this fails, the smoke tests use Chrome
+        continue-on-error: true
+        run: choco install vivaldi -y --no-progress
+
       - name: Smoke-test the script (starts the real app)
         shell: pwsh
         run: |

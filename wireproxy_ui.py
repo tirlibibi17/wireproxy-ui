@@ -80,6 +80,7 @@ RESUME_MAX_AGE_S = 600     # restart wireproxy after an update, if this recent
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+ntdll = ctypes.WinDLL("ntdll")
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 user32.FindWindowExW.argtypes = [wt.HWND, wt.HWND, wt.LPCWSTR, wt.LPCWSTR]
 user32.FindWindowExW.restype = wt.HWND
@@ -89,6 +90,8 @@ kernel32.SetDllDirectoryW.argtypes = [wt.LPCWSTR]
 kernel32.LocalFree.argtypes = [ctypes.c_void_p]
 shell32.CommandLineToArgvW.argtypes = [wt.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
 shell32.CommandLineToArgvW.restype = ctypes.POINTER(wt.LPWSTR)
+ntdll.NtQueryInformationProcess.argtypes = [
+    wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.ULONG, ctypes.POINTER(wt.ULONG)]
 
 
 # --------------------------------------------------------------------------
@@ -148,12 +151,34 @@ class UserError(Exception):
     """A problem to show to the user as it is."""
 
 
+def split_line(line):
+    """A command line -> its arguments, by the rules of Windows."""
+    if not line:
+        return []                        # Windows would return our own program
+    count = ctypes.c_int()
+    argv = shell32.CommandLineToArgvW(line, ctypes.byref(count))
+    if not argv:
+        raise UserError("The command line could not be read.")
+    try:
+        return [argv[i] for i in range(count.value)]
+    finally:
+        kernel32.LocalFree(argv)
+
+
+def find_option(args, name):
+    """Value of --name=value, or None."""
+    for arg in args[1:]:
+        if arg.startswith(f"--{name}="):
+            return arg.split("=", 1)[1]
+    return None
+
+
 class Command:
     """A command line from the settings, ready to run."""
 
     def __init__(self, text):
         self.line = winreg.ExpandEnvironmentStrings(" ".join(text.split("\n")).strip())
-        self.args = self._split(self.line)
+        self.args = split_line(self.line)
         if not self.args:
             raise UserError("The command line is empty. Set it in Settings.")
         self.program = shutil.which(self.args[0])
@@ -165,31 +190,27 @@ class Command:
         # Relative paths in the command are relative to the program's folder
         self.folder = os.path.dirname(self.program)
 
-    @staticmethod
-    def _split(line):
-        if not line:
-            return []                    # Windows would return our own program
-        count = ctypes.c_int()
-        argv = shell32.CommandLineToArgvW(line, ctypes.byref(count))
-        if not argv:
-            raise UserError("The command line could not be read.")
-        try:
-            return [argv[i] for i in range(count.value)]
-        finally:
-            kernel32.LocalFree(argv)
-
     def option(self, name):
-        """Value of --name=value, or None."""
-        for arg in self.args[1:]:
-            if arg.startswith(f"--{name}="):
-                return arg.split("=", 1)[1]
-        return None
+        return find_option(self.args, name)
 
     @property
     def profile(self):
-        """Full path of the browser's --user-data-dir, or None."""
+        """Full path of the browser's profile folder, or None if unknown."""
         value = self.option("user-data-dir")
-        return os.path.normpath(os.path.join(self.folder, value)) if value else None
+        if value:
+            return os.path.normpath(os.path.join(self.folder, value))
+        # Default folder: <root>\Vivaldi\Application\vivaldi.exe keeps its
+        # profile in %LOCALAPPDATA%\Vivaldi\User Data
+        product, last = os.path.split(self.folder)
+        if last.lower() != "application":
+            return None
+        if os.path.exists(os.path.join(self.folder, "stp.viv")):   # standalone Vivaldi
+            return os.path.join(product, "User Data")
+        local = os.environ.get("LOCALAPPDATA", "")
+        for root in (local, os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)")):
+            if root and product.lower().startswith(root.lower() + os.sep):
+                return os.path.join(local, product[len(root) + 1:], "User Data")
+        return None
 
     @property
     def proxy(self):
@@ -301,17 +322,60 @@ class Vivaldi:
                     pass
         return self.handle is not None
 
+    def _command_line(self):
+        """The command line of the running browser ("" if Windows refuses)."""
+        class UnicodeString(ctypes.Structure):
+            _fields_ = [("length", wt.USHORT), ("maximum", wt.USHORT), ("buffer", ctypes.c_void_p)]
+        information, size = 60, wt.ULONG()       # ProcessCommandLineInformation
+        handle = int(self.handle)
+        ntdll.NtQueryInformationProcess(handle, information, None, 0, ctypes.byref(size))
+        data = ctypes.create_string_buffer(size.value + 16)
+        if ntdll.NtQueryInformationProcess(handle, information, data, len(data),
+                                           ctypes.byref(size)) != 0:
+            return ""
+        text = UnicodeString.from_buffer(data)
+        return ctypes.wstring_at(text.buffer, text.length // 2) if text.buffer else ""
+
+    def tunnelled(self, command):
+        """True if the running browser was started with the proxy of `command`."""
+        args = split_line(self._command_line())
+        return all(find_option(args, name) == command.option(name)
+                   for name in ("proxy-server", "proxy-pac-url"))
+
+    def _terminate(self):
+        win32api.TerminateProcess(self.handle, 0)
+        self._exited(5)
+        self.pid = self.handle = None
+
     def start(self, text):
         command = Command(text)
         if self.running(command.profile):
-            return
+            if self.tunnelled(command):
+                return
+            if self._windows():
+                raise UserError("Vivaldi is already open without the tunnel. "
+                                "Close it, then start it again from here.")
+            # No window: a background process that would take over the new
+            # Vivaldi and ignore the proxy
+            log("ending a Vivaldi background process")
+            self._terminate()
         process = command.start(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.pid = process.pid
         self.handle = win32api.OpenProcess(self.ACCESS, False, process.pid)
-        if not command.profile and self._exited(3):
-            raise UserError("Vivaldi was already open, so it ignored the proxy settings and "
-                            "opened a window OUTSIDE the tunnel.\n"
-                            "Add --user-data-dir to its command line in Settings.")
+        if not command.profile:
+            if self._exited(3):
+                raise UserError("Vivaldi may not use the tunnel. Add --user-data-dir to its "
+                                "command line in Settings.")
+            return
+        # The process started here may hand over to another one (after an
+        # update of Vivaldi, for example): what counts is who gets the profile
+        deadline = time.monotonic() + 15
+        while not self._owner_of(command.profile) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        if not self.running(command.profile):
+            raise UserError("Vivaldi closed just after it started.")
+        if not self.tunnelled(command):
+            raise UserError("Vivaldi opened WITHOUT the tunnel. Close it, then try again.")
 
     def _windows(self):
         found = []
@@ -336,8 +400,7 @@ class Vivaldi:
         if not self._exited(CLOSE_WAIT_S):
             if self._windows():
                 raise UserError("Vivaldi is still open. It may be asking for a confirmation.")
-            win32api.TerminateProcess(self.handle, 0)   # only a background process is left
-            self._exited(5)
+            self._terminate()                    # only a background process is left
         self.pid = self.handle = None
 
 
@@ -352,7 +415,8 @@ class Worker(threading.Thread):
         self.app = app
         self.actions = queue.Queue()
         self.wireproxy, self.vivaldi = Wireproxy(), Vivaldi()
-        self.wireproxy_on = self.vivaldi_on = False    # read by the tray icon
+        # Read by the tray icon. tunnelled: Vivaldi runs with the proxy
+        self.wireproxy_on = self.vivaldi_on = self.tunnelled = False
 
     def do(self, action):
         self.actions.put(action)
@@ -380,14 +444,19 @@ class Worker(threading.Thread):
     def refresh(self):
         if self.wireproxy.process and not self.wireproxy.running():
             self.app.notify(self.wireproxy.failure())
-        state = self.wireproxy.running(), self.vivaldi.running(self.profile())
-        if state != (self.wireproxy_on, self.vivaldi_on):
-            self.wireproxy_on, self.vivaldi_on = state
+        command = self.vivaldi_command()
+        vivaldi_on = self.vivaldi.running(command and command.profile)
+        tunnelled = bool(vivaldi_on and command and self.vivaldi.tunnelled(command))
+        if self.tunnelled and vivaldi_on and not tunnelled:
+            self.app.notify("Vivaldi no longer uses the tunnel.")
+        state = self.wireproxy.running(), vivaldi_on, tunnelled
+        if state != (self.wireproxy_on, self.vivaldi_on, self.tunnelled):
+            self.wireproxy_on, self.vivaldi_on, self.tunnelled = state
             self.app.tray.refresh()
 
-    def profile(self):
+    def vivaldi_command(self):
         try:
-            return Command(self.app.config["vivaldi_command"]).profile
+            return Command(self.app.config["vivaldi_command"])
         except UserError:
             return None
 
@@ -402,7 +471,8 @@ class Worker(threading.Thread):
         self.vivaldi.start(self.app.config["vivaldi_command"])
 
     def stop_vivaldi(self):
-        self.vivaldi.stop(self.profile())
+        command = self.vivaldi_command()
+        self.vivaldi.stop(command and command.profile)
 
     def start_both(self):
         proxy = Command(self.app.config["vivaldi_command"]).proxy
@@ -424,7 +494,9 @@ class Worker(threading.Thread):
         self.start_vivaldi()
 
     def stop_both(self):
-        self.stop_vivaldi()
+        self.refresh()
+        if self.tunnelled or not self.vivaldi_command():
+            self.stop_vivaldi()            # opened without the tunnel: not ours
         self.stop_wireproxy()
 
     def quit(self):
@@ -479,8 +551,10 @@ class Tray(threading.Thread):
 
     def data(self):
         worker = self.app.worker
+        vivaldi = ("running" if worker.tunnelled else
+                   "open without the tunnel" if worker.vivaldi_on else "stopped")
         tip = (f"{APP_NAME}\nwireproxy: {'running' if worker.wireproxy_on else 'stopped'}"
-               f"\nVivaldi: {'running' if worker.vivaldi_on else 'stopped'}")
+               f"\nVivaldi: {vivaldi}")
         return (self.hwnd, self.ID,
                 win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP,
                 self.WM_TRAY, self.icons[worker.wireproxy_on], tip)
@@ -537,7 +611,7 @@ class Tray(threading.Thread):
             return (f"{'Stop' if on else 'Start'} {label}",
                     action(f"{'stop' if on else 'start'}_{name}"), False)
         return [
-            toggle("both", "wireproxy and Vivaldi", worker.wireproxy_on and worker.vivaldi_on),
+            toggle("both", "wireproxy and Vivaldi", worker.wireproxy_on and worker.tunnelled),
             None,
             toggle("wireproxy", "wireproxy", worker.wireproxy_on),
             toggle("vivaldi", "Vivaldi", worker.vivaldi_on),
@@ -547,7 +621,7 @@ class Tray(threading.Thread):
             ("Start with Windows", app.toggle_autostart, autostart_enabled()),
             (f"Check for updates...  ({__version__})", app.updater.check_in_background, False),
             None,
-            ("Quit (stops both)", action("quit"), False),
+            ("Quit", action("quit"), False),
         ]
 
     def show_menu(self):
@@ -606,8 +680,8 @@ class SettingsWindow:
         ("wireproxy_command", "wireproxy command line",
          "Without -d (daemon mode): Wireproxy UI already runs it in the background."),
         ("vivaldi_command", "Vivaldi command line",
-         "--proxy-server must match BindAddress in the wireproxy configuration. Keep "
-         "--user-data-dir: without it, an open Vivaldi ignores the proxy."),
+         "--proxy-server must match BindAddress in the wireproxy configuration. Without "
+         "--user-data-dir, your main profile is used: close Vivaldi before starting it here."),
     )
 
     def __init__(self, app):
@@ -674,9 +748,6 @@ class SettingsWindow:
                 continue
             if name == "wireproxy" and {"-d", "--daemon"} & set(command.args):
                 found.append("wireproxy: with -d, Wireproxy UI cannot stop it.")
-            if name == "Vivaldi" and not command.profile:
-                found.append("Vivaldi: without --user-data-dir=..., an open Vivaldi "
-                             "ignores the proxy.")
             if name == "Vivaldi" and not (command.option("proxy-server")
                                           or command.option("proxy-pac-url")):
                 found.append("Vivaldi: there is no --proxy-server=..., so it will not "
@@ -844,6 +915,15 @@ def smoketest(python, browser):
     }
     save_config(good)
     open(PATHS.resume, "w").close()            # as after an update
+
+    def prepare(user_data):
+        """New profile where Vivaldi closes without its "Confirm exit" dialog."""
+        path = os.path.join(user_data, "Default", "Preferences")
+        if not os.path.exists(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"vivaldi": {"system": {"show_exit_confirmation_dialog": False}}}, f)
+    prepare(profile)
     set_dpi_awareness()
     app = App(smoke=True)
     worker = app.worker
@@ -875,6 +955,28 @@ def smoketest(python, browser):
             raise error
         return value
 
+    def main_profile():
+        """Without --user-data-dir."""
+        main = good["vivaldi_command"].replace(f'--user-data-dir="{profile}" ', "")
+        prepare(Command(main).profile)
+        app.config = dict(good, vivaldi_command=main)
+        worker.do("start_both")
+        wait("main profile in the tunnel", lambda: worker.wireproxy_on and worker.tunnelled)
+        wait("browser window", lambda: worker.vivaldi._windows())
+        worker.do("stop_both")
+        wait("main profile stopped", is_state(False, False))
+        if app.notifications:
+            raise RuntimeError(f"unexpected notifications: {app.notifications}")
+        subprocess.Popen([browser, "--no-first-run", "about:blank"])
+        wait("browser opened outside", lambda: worker.vivaldi_on and not worker.tunnelled)
+        wait("browser window", lambda: worker.vivaldi._windows())
+        worker.do("start_both")
+        wait("warning", lambda: any("already open" in n for n in app.notifications))
+        worker.do("stop_both")
+        wait("only wireproxy stopped", is_state(False, True))
+        worker.do("stop_vivaldi")
+        wait("browser stopped", is_state(False, False))
+
     def scenario():
         wait("resume after an update", is_state(True, False))
         worker.do("stop_both")
@@ -895,6 +997,9 @@ def smoketest(python, browser):
             raise RuntimeError("the browser is still running")
         if app.notifications:
             raise RuntimeError(f"unexpected notifications: {app.notifications}")
+
+        if os.environ.get("CI"):               # not with a developer's own browser
+            main_profile()
 
         # wireproxy fails: Vivaldi must not start, and the reason is shown
         app.config = dict(good, wireproxy_command=f'"{python}" "{fake}" fail')
@@ -920,7 +1025,7 @@ def smoketest(python, browser):
         if load_config()["wireproxy_command"] != good["wireproxy_command"] + " --extra":
             raise RuntimeError(f"wrong settings saved: {load_config()}")
         if len(SettingsWindow.problems({"wireproxy_command": f'"{python}" -d',
-                                        "vivaldi_command": f'"{browser}"'})) != 3:
+                                        "vivaldi_command": f'"{browser}"'})) != 2:
             raise RuntimeError("wrong settings are not reported")
 
         if len(app.tray.menu_items()) != 11 or not app.tray.is_alive():

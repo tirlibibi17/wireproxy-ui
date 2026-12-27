@@ -55,8 +55,10 @@ The default command lines are:
 - Relative paths are relative to the folder of the program being started.
 - Do not use wireproxy's `-d` (daemon) option: the app could not stop it.
 - `--proxy-server` must match `BindAddress` in `wireproxy.conf`.
-- Keep `--user-data-dir`. It gives the tunnel its own Vivaldi profile. Without
-  it, a Vivaldi that is already open ignores the proxy.
+- `--user-data-dir` gives the tunnel its own Vivaldi profile, so your normal
+  Vivaldi can stay open outside the tunnel. Remove it to use your main profile.
+  In that case, close Vivaldi before you start it from the app: a Vivaldi that
+  is already open ignores the proxy, and the app then warns you.
 - To tunnel only some sites, use `--proxy-pac-url` instead of `--proxy-server`.
 
 Any Chromium browser (Chrome, Edge, Brave...) works in place of Vivaldi.
@@ -67,7 +69,11 @@ Settings and logs are in `%APPDATA%\WireproxyUI`.
 
 - Stopping Vivaldi closes its windows as if you had clicked their X. If it
   asks for a confirmation, answer it: the app never forces it to close.
-- **Quit** stops both programs. If Vivaldi stays open, the app does not quit.
+  Vivaldi does ask by default: search for "exit confirmation" in its settings
+  to turn this off.
+- The tray icon's tooltip says when Vivaldi is open without the tunnel. **Quit**
+  leaves such a Vivaldi open.
+- **Quit** stops wireproxy, and Vivaldi if it uses the tunnel. If Vivaldi stays open, the app does not quit.
 - "Running" means that the wireproxy program is running. It does not prove
   that the WireGuard server answers: see the log if pages do not load.
 
@@ -108,7 +114,7 @@ pythonw wireproxy_ui.py
 ## Build and release
 
 GitHub Actions builds the exe and the installer on every push to `main`, and
-tests the exe with a stand-in for wireproxy and a real browser. To release,
+tests the exe with a stand-in for wireproxy and the real Vivaldi. To release,
 publish a release on GitHub with a new tag such as `v1.0.0`, or push the tag.
 The build attaches the files and the release notes are written from the commit
 history.

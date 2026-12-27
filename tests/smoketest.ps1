@@ -3,7 +3,9 @@
 #   tests\smoketest.ps1 dist\WireproxyUI.exe
 param([string]$Program, [string]$Script)
 $python = (Get-Command python).Source
-$browser = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+$browser = @("$env:LOCALAPPDATA\Vivaldi\Application\vivaldi.exe",
+             "$env:ProgramFiles\Vivaldi\Application\vivaldi.exe",
+             "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
              "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe") |
     Where-Object { Test-Path $_ } | Select-Object -First 1
 $arguments = @($Script, "--smoketest", "`"$python`"", "`"$browser`"") | Where-Object { $_ }
