@@ -17,6 +17,8 @@ proxy. The rest of the PC keeps its normal connection.
 - **Start and stop** wireproxy and Vivaldi, together or separately. Starting
   both waits until wireproxy accepts connections, then opens Vivaldi. If
   wireproxy fails, Vivaldi does not start.
+- **Recognisable Vivaldi**: the Vivaldi that uses the tunnel has a small green
+  tunnel on its taskbar icon, so you can tell it from your normal one.
 - **Configurable command lines** for both programs.
 - **No console window**: wireproxy's output goes to a log file, one click away
   in the menu. A notification tells you if wireproxy stops by itself.

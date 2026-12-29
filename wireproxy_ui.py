@@ -31,6 +31,7 @@ import queue
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -81,6 +82,7 @@ RESUME_MAX_AGE_S = 600     # restart wireproxy after an update, if this recent
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 ntdll = ctypes.WinDLL("ntdll")
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 user32.FindWindowExW.argtypes = [wt.HWND, wt.HWND, wt.LPCWSTR, wt.LPCWSTR]
 user32.FindWindowExW.restype = wt.HWND
@@ -92,6 +94,26 @@ shell32.CommandLineToArgvW.argtypes = [wt.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
 shell32.CommandLineToArgvW.restype = ctypes.POINTER(wt.LPWSTR)
 ntdll.NtQueryInformationProcess.argtypes = [
     wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.ULONG, ctypes.POINTER(wt.ULONG)]
+user32.PrivateExtractIconsW.argtypes = [
+    wt.LPCWSTR, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(wt.HICON),
+    ctypes.c_void_p, wt.UINT, wt.UINT]
+user32.PrivateExtractIconsW.restype = wt.UINT
+user32.DrawIconEx.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, wt.HICON, ctypes.c_int,
+                              ctypes.c_int, wt.UINT, wt.HBRUSH, wt.UINT]
+user32.CreateIconIndirect.argtypes = [ctypes.c_void_p]
+user32.CreateIconIndirect.restype = wt.HICON
+user32.DestroyIcon.argtypes = [wt.HICON]
+gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+gdi32.CreateCompatibleDC.restype = wt.HDC
+gdi32.CreateDIBSection.argtypes = [wt.HDC, ctypes.c_void_p, wt.UINT, ctypes.c_void_p,
+                                   wt.HANDLE, wt.DWORD]
+gdi32.CreateDIBSection.restype = wt.HBITMAP
+gdi32.CreateBitmap.argtypes = [ctypes.c_int, ctypes.c_int, wt.UINT, wt.UINT, ctypes.c_void_p]
+gdi32.CreateBitmap.restype = wt.HBITMAP
+gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+gdi32.SelectObject.restype = wt.HGDIOBJ
+gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
+gdi32.DeleteDC.argtypes = [wt.HDC]
 
 
 # --------------------------------------------------------------------------
@@ -284,6 +306,43 @@ class Wireproxy:
         return f"wireproxy stopped (exit code {code})." + (f"\n{lines[-1][:150]}" if lines else "")
 
 
+class IconInfo(ctypes.Structure):
+    _fields_ = [("is_icon", wt.BOOL), ("x", wt.DWORD), ("y", wt.DWORD),
+                ("mask", wt.HBITMAP), ("colour", wt.HBITMAP)]
+
+
+def badged_icon(program, size):
+    """The icon of a program with the green tunnel in its lower right corner."""
+    icon = wt.HICON()
+    if user32.PrivateExtractIconsW(program, 0, size, size, ctypes.byref(icon), None, 1, 0) != 1:
+        raise OSError(f"no icon in {program}")
+    small = round(size * 0.6)
+    badge = win32gui.LoadImage(0, os.path.join(RESOURCES, "icons", "wireproxy_ui.ico"),
+                               win32con.IMAGE_ICON, small, small, win32con.LR_LOADFROMFILE)
+    header = ctypes.create_string_buffer(
+        struct.pack("<IiiHHIIiiII", 40, size, -size, 1, 32, 0, 0, 0, 0, 0, 0), 44)
+    bits = ctypes.c_void_p()
+    dc = gdi32.CreateCompatibleDC(None)
+    colour = gdi32.CreateDIBSection(dc, header, 0, ctypes.byref(bits), None, 0)
+    mask = gdi32.CreateBitmap(size, size, 1, 1, bytes(((size + 15) // 16) * 2 * size))
+    previous = gdi32.SelectObject(dc, colour)
+    try:
+        user32.DrawIconEx(dc, 0, 0, icon, size, size, 0, None, win32con.DI_NORMAL)
+        user32.DrawIconEx(dc, size - small, size - small, badge, small, small, 0, None,
+                          win32con.DI_NORMAL)
+        gdi32.SelectObject(dc, previous)
+        result = user32.CreateIconIndirect(ctypes.byref(IconInfo(True, 0, 0, mask, colour)))
+    finally:
+        gdi32.DeleteDC(dc)
+        gdi32.DeleteObject(colour)
+        gdi32.DeleteObject(mask)
+        user32.DestroyIcon(icon)
+        win32gui.DestroyIcon(badge)
+    if not result:
+        raise OSError("could not draw the icon")
+    return result
+
+
 class Vivaldi:
     """Vivaldi, or any other Chromium browser.
 
@@ -295,6 +354,7 @@ class Vivaldi:
 
     def __init__(self):
         self.pid = self.handle = None
+        self.icons = {}                          # {ICON_BIG or ICON_SMALL: badged icon}
 
     @staticmethod
     def _owner_of(profile):
@@ -388,6 +448,27 @@ class Vivaldi:
         win32gui.EnumWindows(visit, None)
         return found
 
+    def mark_windows(self, program):
+        """Puts the green tunnel on the windows' icons (taskbar, Alt+Tab)."""
+        if not self.icons:
+            self.icons = {
+                kind: badged_icon(program, win32api.GetSystemMetrics(metric))
+                for kind, metric in ((win32con.ICON_BIG, win32con.SM_CXICON),
+                                     (win32con.ICON_SMALL, win32con.SM_CXSMICON))}
+        for kind, icon in self.icons.items():
+            self._set_icon(kind, icon)
+
+    def _set_icon(self, kind, icon):
+        for hwnd in self._windows():
+            try:
+                _, current = win32gui.SendMessageTimeout(
+                    hwnd, win32con.WM_GETICON, kind, 0, win32con.SMTO_ABORTIFHUNG, 500)
+                if current != icon:
+                    win32gui.SendMessageTimeout(hwnd, win32con.WM_SETICON, kind, icon,
+                                                win32con.SMTO_ABORTIFHUNG, 500)
+            except pywintypes.error:             # closed, or busy: next time
+                pass
+
     def stop(self, profile=None):
         """Closes the windows as the user would, so that the session is saved."""
         if not self.running(profile):
@@ -417,6 +498,7 @@ class Worker(threading.Thread):
         self.wireproxy, self.vivaldi = Wireproxy(), Vivaldi()
         # Read by the tray icon. tunnelled: Vivaldi runs with the proxy
         self.wireproxy_on = self.vivaldi_on = self.tunnelled = False
+        self.marking = True                # put the green tunnel on Vivaldi's icon
 
     def do(self, action):
         self.actions.put(action)
@@ -449,6 +531,12 @@ class Worker(threading.Thread):
         tunnelled = bool(vivaldi_on and command and self.vivaldi.tunnelled(command))
         if self.tunnelled and vivaldi_on and not tunnelled:
             self.app.notify("Vivaldi no longer uses the tunnel.")
+        if tunnelled and self.marking:
+            try:
+                self.vivaldi.mark_windows(command.program)
+            except OSError as exc:
+                log(f"could not mark Vivaldi's icon: {exc}")
+                self.marking = False
         state = self.wireproxy.running(), vivaldi_on, tunnelled
         if state != (self.wireproxy_on, self.vivaldi_on, self.tunnelled):
             self.wireproxy_on, self.vivaldi_on, self.tunnelled = state
@@ -989,6 +1077,9 @@ def smoketest(python, browser):
         with open(PATHS.wireproxy_log) as f:
             if "listening" not in f.read():
                 raise RuntimeError("wireproxy's output is not in the log")
+        wait("green tunnel on the browser's icon", lambda: worker.vivaldi.icons and all(
+            win32gui.SendMessage(hwnd, win32con.WM_GETICON, win32con.ICON_BIG, 0)
+            == worker.vivaldi.icons[win32con.ICON_BIG] for hwnd in worker.vivaldi._windows()))
         if not Vivaldi().running(profile):     # as after a restart of this app
             raise RuntimeError("a new instance does not find the browser")
         worker.do("stop_both")
