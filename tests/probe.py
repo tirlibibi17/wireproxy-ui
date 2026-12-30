@@ -17,12 +17,17 @@ def fresh():
     global b
     b = w.Browser("Edge"); d = tempfile.mkdtemp()
     b.start(f'"{exe}" --proxy-server=socks5://127.0.0.1:1 --user-data-dir="{d}" --no-first-run about:blank'); time.sleep(10)
-for name in ("clear-icon", "new-id"):
-    fresh(); show("start"); shot(name + "-1")
-    b.mark_windows(exe); shot(name + "-2")
+
+ico = os.path.abspath("docs/edge-badge.ico"); w.save_badged_icon(exe, ico)
+def go(name, steps):
+    fresh()
     try:
-        put("RelaunchIconResource", None) if name == "clear-icon" else put("ID", "tirlibibi17.WireproxyUI.Edge")
+        for f in steps: f()
     except Exception as e: print("PROBE failed", name, repr(e), flush=True)
-    show("changed " + name); shot(name + "-3")
-    b.mark_windows(exe); shot(name + "-4"); time.sleep(5); show("later " + name)
-    b._terminate(); time.sleep(3)
+    show(name); shot(name); b._terminate(); time.sleep(3)
+icon = lambda: put("RelaunchIconResource", ico + ",0")
+newid = lambda: put("ID", "tirlibibi17.WireproxyUI.Edge" + str(time.time()))
+go("a-icon", [icon])
+go("b-icon-id", [icon, newid])
+go("c-clear-id-seticon", [lambda: put("RelaunchIconResource", None), newid, lambda: b.mark_windows(exe)])
+go("d-noid", [lambda: put("RelaunchIconResource", None), lambda: put("RelaunchCommand", None), lambda: put("RelaunchDisplayNameResource", None), lambda: put("ID", None), lambda: b.mark_windows(exe)])

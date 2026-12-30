@@ -324,7 +324,9 @@ class IconInfo(ctypes.Structure):
 
 
 def badged_icon(program, size):
-    """The icon of a program with the green tunnel in its lower right corner."""
+    """The icon of a program with the green tunnel in its lower right corner.
+
+    Returns its handle and its pixels (BGRA, from the top)."""
     icon = wt.HICON()
     if user32.PrivateExtractIconsW(program, 0, size, size, ctypes.byref(icon), None, 1, 0) != 1:
         raise OSError(f"no icon in {program}")
@@ -344,6 +346,8 @@ def badged_icon(program, size):
                           win32con.DI_NORMAL)
         gdi32.SelectObject(dc, previous)
         result = user32.CreateIconIndirect(ctypes.byref(IconInfo(True, 0, 0, mask, colour)))
+        gdi32.GdiFlush()
+        pixels = ctypes.string_at(bits, size * size * 4)
     finally:
         gdi32.DeleteDC(dc)
         gdi32.DeleteObject(colour)
@@ -352,7 +356,25 @@ def badged_icon(program, size):
         win32gui.DestroyIcon(badge)
     if not result:
         raise OSError("could not draw the icon")
-    return result
+    return result, pixels
+
+
+def save_badged_icon(program, path):
+    """Writes the badged icon of a program to an .ico file."""
+    images = []
+    for size in (16, 20, 24, 32, 40, 48, 64):
+        icon, pixels = badged_icon(program, size)
+        user32.DestroyIcon(icon)
+        rows = [pixels[i:i + size * 4] for i in range(0, len(pixels), size * 4)]
+        images.append((size, struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0, 0, 0, 0, 0, 0)
+                       + b"".join(reversed(rows)) + bytes((size + 31) // 32 * 4 * size)))
+    position = 6 + 16 * len(images)
+    directory = struct.pack("<HHH", 0, 1, len(images))
+    for size, data in images:
+        directory += struct.pack("<BBBBHHII", size, size, 0, 0, 1, 32, len(data), position)
+        position += len(data)
+    with open(path, "wb") as f:
+        f.write(directory + b"".join(data for _, data in images))
 
 
 class Browser:
@@ -468,7 +490,7 @@ class Browser:
         """Puts the green tunnel on the windows' icons (taskbar, Alt+Tab)."""
         if not self.icons:
             self.icons = {
-                kind: badged_icon(program, win32api.GetSystemMetrics(metric))
+                kind: badged_icon(program, win32api.GetSystemMetrics(metric))[0]
                 for kind, metric in ((win32con.ICON_BIG, win32con.SM_CXICON),
                                      (win32con.ICON_SMALL, win32con.SM_CXSMICON))}
         for kind, icon in self.icons.items():
@@ -830,7 +852,7 @@ class SettingsWindow:
         for key, label, hint in self.FIELDS:
             row = frame.grid_size()[1]
             ttk.Label(frame, text=label, font=("Segoe UI", 10, "bold")).grid(row=row, sticky="w")
-            text = tk.Text(frame, height=3, width=78, wrap="word", font=("Consolas", 10),
+            text = tk.Text(frame, height=4, width=78, wrap="word", font=("Consolas", 10),
                            undo=True, padx=6, pady=4)
             text.insert("1.0", app.config[key])
             text.edit_reset()
