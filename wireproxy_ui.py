@@ -41,6 +41,7 @@ import traceback
 import winreg
 from tkinter import messagebox, ttk
 
+import pythoncom
 import pywintypes
 import win32api
 import win32con
@@ -48,6 +49,7 @@ import win32event
 import win32gui
 import win32job
 import win32process
+from win32com.propsys import propsys
 
 from updater import Updater
 
@@ -324,9 +326,7 @@ class IconInfo(ctypes.Structure):
 
 
 def badged_icon(program, size):
-    """The icon of a program with the green tunnel in its lower right corner.
-
-    Returns its handle and its pixels (BGRA, from the top)."""
+    """The icon of a program with the green tunnel in its lower right corner."""
     icon = wt.HICON()
     if user32.PrivateExtractIconsW(program, 0, size, size, ctypes.byref(icon), None, 1, 0) != 1:
         raise OSError(f"no icon in {program}")
@@ -346,8 +346,6 @@ def badged_icon(program, size):
                           win32con.DI_NORMAL)
         gdi32.SelectObject(dc, previous)
         result = user32.CreateIconIndirect(ctypes.byref(IconInfo(True, 0, 0, mask, colour)))
-        gdi32.GdiFlush()
-        pixels = ctypes.string_at(bits, size * size * 4)
     finally:
         gdi32.DeleteDC(dc)
         gdi32.DeleteObject(colour)
@@ -356,25 +354,12 @@ def badged_icon(program, size):
         win32gui.DestroyIcon(badge)
     if not result:
         raise OSError("could not draw the icon")
-    return result, pixels
+    return result
 
 
-def save_badged_icon(program, path):
-    """Writes the badged icon of a program to an .ico file."""
-    images = []
-    for size in (16, 20, 24, 32, 40, 48, 64):
-        icon, pixels = badged_icon(program, size)
-        user32.DestroyIcon(icon)
-        rows = [pixels[i:i + size * 4] for i in range(0, len(pixels), size * 4)]
-        images.append((size, struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0, 0, 0, 0, 0, 0)
-                       + b"".join(reversed(rows)) + bytes((size + 31) // 32 * 4 * size)))
-    position = 6 + 16 * len(images)
-    directory = struct.pack("<HHH", 0, 1, len(images))
-    for size, data in images:
-        directory += struct.pack("<BBBBHHII", size, size, 0, 0, 1, 32, len(data), position)
-        position += len(data)
-    with open(path, "wb") as f:
-        f.write(directory + b"".join(data for _, data in images))
+# Taskbar properties of a window (propkey.h)
+APP_USER_MODEL = pywintypes.IID("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}")
+RELAUNCH_ICON, TASKBAR_GROUP, PREVENT_PINNING = ((APP_USER_MODEL, n) for n in (3, 5, 9))
 
 
 class Browser:
@@ -490,11 +475,30 @@ class Browser:
         """Puts the green tunnel on the windows' icons (taskbar, Alt+Tab)."""
         if not self.icons:
             self.icons = {
-                kind: badged_icon(program, win32api.GetSystemMetrics(metric))[0]
+                kind: badged_icon(program, win32api.GetSystemMetrics(metric))
                 for kind, metric in ((win32con.ICON_BIG, win32con.SM_CXICON),
                                      (win32con.ICON_SMALL, win32con.SM_CXSMICON))}
         for kind, icon in self.icons.items():
             self._set_icon(kind, icon)
+        for hwnd in self._windows():
+            try:
+                self._leave_taskbar_group(hwnd)
+            except pywintypes.com_error:         # closed in the meantime
+                pass
+
+    def _leave_taskbar_group(self, hwnd):
+        """Edge gives the taskbar its own icon, which hides ours: remove it.
+
+        The taskbar notices only if the window changes group. In its own group
+        the window must not be pinned: the pin would start a normal Edge."""
+        store = propsys.SHGetPropertyStoreForWindow(hwnd, propsys.IID_IPropertyStore)
+        if not store.GetValue(RELAUNCH_ICON).GetValue():
+            return
+        store.SetValue(PREVENT_PINNING, propsys.PROPVARIANTType(True, pythoncom.VT_BOOL))
+        store.SetValue(RELAUNCH_ICON, propsys.PROPVARIANTType(None, pythoncom.VT_EMPTY))
+        store.SetValue(TASKBAR_GROUP,
+                       propsys.PROPVARIANTType(f"tirlibibi17.WireproxyUI.{self.name}"))
+        store.Commit()
 
     def _set_icon(self, kind, icon):
         for hwnd in self._windows():
@@ -542,6 +546,7 @@ class Worker(threading.Thread):
         self.actions.put((action, args))
 
     def run(self):
+        pythoncom.CoInitialize()           # for the taskbar properties
         while True:
             try:
                 action = self.actions.get(timeout=1)
@@ -1150,6 +1155,9 @@ def smoketest(python, browser, edge):
         wait("green tunnel on Edge's icon", lambda: edge_browser._windows() and all(
             win32gui.SendMessage(hwnd, win32con.WM_GETICON, win32con.ICON_BIG, 0)
             == edge_browser.icons.get(win32con.ICON_BIG) for hwnd in edge_browser._windows()))
+        if any(propsys.SHGetPropertyStoreForWindow(hwnd, propsys.IID_IPropertyStore)
+               .GetValue(RELAUNCH_ICON).GetValue() for hwnd in edge_browser._windows()):
+            raise RuntimeError("Edge's own icon hides the green tunnel")
         time.sleep(3)
         screenshot([0, 40, 9999, 9999], "smoketest-desktop.png")
         worker.do("stop_browser", "edge_command")

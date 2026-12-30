@@ -53,13 +53,88 @@ jobs:
         continue-on-error: true
         run: choco install vivaldi -y --no-progress
 
-      - name: Probe (temporary)
-        run: pip install -q pillow && python -X utf8 tests/probe.py
+      - name: Smoke-test the script (starts the real app)
+        shell: pwsh
+        run: |
+          pip install pillow   # screenshot of the settings window
+          .\tests\smoketest.ps1 python wireproxy_ui.py
 
       - name: Commit screenshots (temporary)
         if: always()
         shell: bash
         run: |
+          cp smoketest-*.png docs/ || true
+          rm -f %LOCALAPPDATA% ; python - <<'P'
+          import subprocess, time, os
+          p = subprocess.Popen(["python", "wireproxy_ui.py"]); time.sleep(7)
+          from PIL import ImageGrab
+          ImageGrab.grab().save("docs/smoketest-first.png"); p.kill()
+          P
           git config user.name ci; git config user.email ci@users.noreply.github.com
           git add -f docs; git commit -qm shots; git push origin HEAD:refs/heads/ci-check
 
+      - name: Build exe
+        run: >
+          pyinstaller --onefile --noconsole --icon icons/wireproxy_ui.ico --name WireproxyUI
+          --add-data "icons;icons" --exclude-module PIL
+          --hidden-import wireproxy_ui_version
+          wireproxy_ui.py
+
+      - name: Smoke-test the exe (starts the real app)
+        shell: pwsh
+        run: .\tests\smoketest.ps1 dist\WireproxyUI.exe
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DMyAppVersion=${{ steps.version.outputs.number }}" installer\wireproxy_ui.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Checksums
+        # updater.py checks the downloaded installer against this file
+        shell: pwsh
+        run: |
+          Get-ChildItem dist\WireproxyUI.exe, dist\WireproxyUI-Setup-*.exe | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content -Encoding ascii dist\SHA256SUMS.txt
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: WireproxyUI-${{ steps.version.outputs.number }}
+          path: |
+            dist/WireproxyUI.exe
+            dist/WireproxyUI-Setup-*.exe
+            dist/SHA256SUMS.txt
+            smoketest-settings.png
+
+      - name: Attach files to the release created on GitHub's website
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: gh release upload "${{ steps.version.outputs.tag }}" dist/WireproxyUI.exe dist/WireproxyUI-Setup-*.exe dist/SHA256SUMS.txt --clobber
+
+      - name: Publish release for a pushed tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        # Publishing a release on GitHub's website also creates its tag, which
+        # starts this run too: the "release" run attaches the files, so skip.
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "Release $tag already exists (published on GitHub's website); the release run attaches the files."
+          else
+            # Notes from the git history (a release created here does not start
+            # the "Release notes" workflow, so they are written now)
+            updater=$(python -c "from importlib.metadata import version; print(version('app-updater'))")
+            python tools/release_notes.py "$tag" --updater "$updater" > release-notes.md
+            gh release create "$tag" dist/WireproxyUI.exe dist/WireproxyUI-Setup-*.exe dist/SHA256SUMS.txt --title "Wireproxy UI $tag" --notes-file release-notes.md
+          fi
