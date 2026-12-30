@@ -152,6 +152,17 @@ pyinstaller --onefile --noconsole --icon icons/wireproxy_ui.ico --name Wireproxy
 
 `tools/make_icon.py` (needs Pillow) redraws the icons.
 
+### Publish a release from a PC
+
+```
+python tools/new_release.py
+```
+
+The script asks which number to increase (patch, minor or major), then
+publishes the release with [GitHub CLI](https://cli.github.com) (`gh`), signed
+in with `gh auth login`. The release contains what is on GitHub, so push your
+changes first. Add `--dry-run` to publish nothing.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
