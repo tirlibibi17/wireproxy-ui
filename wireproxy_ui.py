@@ -1,12 +1,12 @@
 """
-wireproxy_ui.py - start and stop wireproxy and Vivaldi from the system tray.
+wireproxy_ui.py - use wireproxy with Vivaldi and Edge, from the system tray.
 
 wireproxy (https://github.com/windtf/wireproxy) turns a WireGuard connection
-into a local SOCKS5 proxy, without a network adapter or admin rights. Vivaldi,
-or any other Chromium browser, is started with a command line that uses it.
+into a local SOCKS5 proxy, without a network adapter or admin rights. Vivaldi
+and Edge are started with command lines that use it.
 
   * Runs hidden with an icon in the notification area. Click it for the menu.
-  * Both command lines are set in "Settings...".
+  * The command lines are set in "Settings...".
   * wireproxy runs without a console window. Its output goes to a log file.
   * wireproxy never outlives this app, even if the app is killed.
 
@@ -19,7 +19,7 @@ Updates:      checked at startup and once a day, or with "Check for updates..."
 Smoke test (used by CI):  python wireproxy_ui.py --smoketest
 
 Threads: Tk (settings window) runs in the main thread, the tray icon in its
-own thread, and a worker thread starts, stops and watches the two programs, so
+own thread, and a worker thread starts, stops and watches the programs, so
 that nothing slow ever blocks the menu.
 """
 
@@ -72,11 +72,16 @@ DEFAULT_CONFIG = {
     "wireproxy_command": r'"C:\vpn\wireproxy.exe" -c "C:\vpn\wireproxy.conf"',
     "vivaldi_command": r'"%LOCALAPPDATA%\Vivaldi\Application\vivaldi.exe" '
                        r'--proxy-server="socks5://127.0.0.1:25344" '
-                       r'--user-data-dir="%LOCALAPPDATA%\Vivaldi-VPN"',
+                       r'--user-data-dir="%LOCALAPPDATA%\Vivaldi-VPN" '
+                       r'--webrtc-ip-handling-policy=disable_non_proxied_udp',
+    "edge_command": r'"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" '
+                    r'--proxy-server="socks5://127.0.0.1:25344" '
+                    r'--user-data-dir="%LOCALAPPDATA%\Edge-VPN"',
 }
+BROWSERS = {"vivaldi_command": "Vivaldi", "edge_command": "Edge"}   # setting: name
 
-PROXY_WAIT_S = 10          # wait for wireproxy's port before starting Vivaldi
-CLOSE_WAIT_S = 10          # wait for Vivaldi to close its windows
+PROXY_WAIT_S = 10          # wait for wireproxy's port before starting a browser
+CLOSE_WAIT_S = 10          # wait for a browser to close its windows
 RESUME_MAX_AGE_S = 600     # restart wireproxy after an update, if this recent
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -241,6 +246,13 @@ class Command:
                           self.option("proxy-server") or "")
         return (match.group(1).strip("[]"), int(match.group(2))) if match else None
 
+    @property
+    def webrtc_exposed(self):
+        """True if WebRTC may reveal the real IP address, and an option would
+        prevent it. Edge is left out: it ignores this option."""
+        return (os.path.basename(self.program).lower() != "msedge.exe"
+                and self.option("webrtc-ip-handling-policy") != "disable_non_proxied_udp")
+
     def start(self, **options):
         # A PyInstaller .exe passes its private DLL folder and variables on to
         # the programs it starts, which can break them: hide both.
@@ -259,7 +271,7 @@ class Command:
 
 
 # --------------------------------------------------------------------------
-# The two programs (used from the worker thread only)
+# The programs (used from the worker thread only)
 # --------------------------------------------------------------------------
 class Wireproxy:
     def __init__(self):
@@ -343,17 +355,21 @@ def badged_icon(program, size):
     return result
 
 
-class Vivaldi:
-    """Vivaldi, or any other Chromium browser.
+class Browser:
+    """Vivaldi, Edge or any other Chromium browser.
 
-    The browser is recognised by its profile folder, not only as the process
+    It is recognised by its profile folder, not only as the process
     started here: it is still found after this app has been restarted."""
 
     ACCESS = (win32con.SYNCHRONIZE | win32con.PROCESS_TERMINATE
               | win32con.PROCESS_QUERY_LIMITED_INFORMATION)
 
-    def __init__(self):
+    def __init__(self, name):
+        self.name = name
         self.pid = self.handle = None
+        # Read by the tray icon. tunnelled: it runs with the proxy
+        self.on = self.tunnelled = False
+        self.marking = True                      # put the green tunnel on its icon
         self.icons = {}                          # {ICON_BIG or ICON_SMALL: badged icon}
 
     @staticmethod
@@ -396,7 +412,7 @@ class Vivaldi:
         text = UnicodeString.from_buffer(data)
         return ctypes.wstring_at(text.buffer, text.length // 2) if text.buffer else ""
 
-    def tunnelled(self, command):
+    def uses_proxy_of(self, command):
         """True if the running browser was started with the proxy of `command`."""
         args = split_line(self._command_line())
         return all(find_option(args, name) == command.option(name)
@@ -410,32 +426,32 @@ class Vivaldi:
     def start(self, text):
         command = Command(text)
         if self.running(command.profile):
-            if self.tunnelled(command):
+            if self.uses_proxy_of(command):
                 return
             if self._windows():
-                raise UserError("Vivaldi is already open without the tunnel. "
+                raise UserError(f"{self.name} is already open without the tunnel. "
                                 "Close it, then start it again from here.")
             # No window: a background process that would take over the new
-            # Vivaldi and ignore the proxy
-            log("ending a Vivaldi background process")
+            # one and ignore the proxy
+            log(f"ending a background process of {self.name}")
             self._terminate()
         process = command.start(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.pid = process.pid
         self.handle = win32api.OpenProcess(self.ACCESS, False, process.pid)
         if not command.profile:
             if self._exited(3):
-                raise UserError("Vivaldi may not use the tunnel. Add --user-data-dir to its "
+                raise UserError(f"{self.name} may not use the tunnel. Add --user-data-dir to its "
                                 "command line in Settings.")
             return
         # The process started here may hand over to another one (after an
-        # update of Vivaldi, for example): what counts is who gets the profile
+        # update of the browser, for example): what counts is who gets the profile
         deadline = time.monotonic() + 15
         while not self._owner_of(command.profile) and time.monotonic() < deadline:
             time.sleep(0.2)
         if not self.running(command.profile):
-            raise UserError("Vivaldi closed just after it started.")
-        if not self.tunnelled(command):
-            raise UserError("Vivaldi opened WITHOUT the tunnel. Close it, then try again.")
+            raise UserError(f"{self.name} closed just after it started.")
+        if not self.uses_proxy_of(command):
+            raise UserError(f"{self.name} opened WITHOUT the tunnel. Close it, then try again.")
 
     def _windows(self):
         found = []
@@ -480,7 +496,7 @@ class Vivaldi:
                 pass
         if not self._exited(CLOSE_WAIT_S):
             if self._windows():
-                raise UserError("Vivaldi is still open. It may be asking for a confirmation.")
+                raise UserError(f"{self.name} is still open. It may be asking for a confirmation.")
             self._terminate()                    # only a background process is left
         self.pid = self.handle = None
 
@@ -489,19 +505,19 @@ class Vivaldi:
 # Worker thread
 # --------------------------------------------------------------------------
 class Worker(threading.Thread):
-    """Runs the actions one after the other and watches both programs."""
+    """Runs the actions one after the other and watches the programs."""
 
     def __init__(self, app):
         super().__init__(daemon=True)
         self.app = app
         self.actions = queue.Queue()
-        self.wireproxy, self.vivaldi = Wireproxy(), Vivaldi()
-        # Read by the tray icon. tunnelled: Vivaldi runs with the proxy
-        self.wireproxy_on = self.vivaldi_on = self.tunnelled = False
-        self.marking = True                # put the green tunnel on Vivaldi's icon
+        self.wireproxy = Wireproxy()
+        self.wireproxy_on = False          # read by the tray icon
+        self.browsers = {setting: Browser(name) for setting, name in BROWSERS.items()}
+        self.warned = set()                # browsers whose WebRTC warning was shown
 
-    def do(self, action):
-        self.actions.put(action)
+    def do(self, action, *args):
+        self.actions.put((action, args))
 
     def run(self):
         while True:
@@ -511,8 +527,9 @@ class Worker(threading.Thread):
                 action = None
             try:
                 if action:
-                    log(action)
-                    getattr(self, action)()
+                    name, args = action
+                    log(" ".join((name, *args)))
+                    getattr(self, name)(*args)
             except UserError as exc:
                 self.app.notify(str(exc))
             except Exception:
@@ -526,25 +543,29 @@ class Worker(threading.Thread):
     def refresh(self):
         if self.wireproxy.process and not self.wireproxy.running():
             self.app.notify(self.wireproxy.failure())
-        command = self.vivaldi_command()
-        vivaldi_on = self.vivaldi.running(command and command.profile)
-        tunnelled = bool(vivaldi_on and command and self.vivaldi.tunnelled(command))
-        if self.tunnelled and vivaldi_on and not tunnelled:
-            self.app.notify("Vivaldi no longer uses the tunnel.")
-        if tunnelled and self.marking:
-            try:
-                self.vivaldi.mark_windows(command.program)
-            except OSError as exc:
-                log(f"could not mark Vivaldi's icon: {exc}")
-                self.marking = False
-        state = self.wireproxy.running(), vivaldi_on, tunnelled
-        if state != (self.wireproxy_on, self.vivaldi_on, self.tunnelled):
-            self.wireproxy_on, self.vivaldi_on, self.tunnelled = state
+        changed = self.wireproxy.running() != self.wireproxy_on
+        self.wireproxy_on = self.wireproxy.running()
+        for setting, browser in self.browsers.items():
+            command = self.command(setting)
+            on = browser.running(command and command.profile)
+            tunnelled = bool(on and command and browser.uses_proxy_of(command))
+            if browser.tunnelled and on and not tunnelled:
+                self.app.notify(f"{browser.name} no longer uses the tunnel.")
+            if tunnelled and browser.marking:
+                try:
+                    browser.mark_windows(command.program)
+                except OSError as exc:
+                    log(f"could not mark the icon of {browser.name}: {exc}")
+                    browser.marking = False
+            changed |= (on, tunnelled) != (browser.on, browser.tunnelled)
+            browser.on, browser.tunnelled = on, tunnelled
+        if changed:
             self.app.tray.refresh()
 
-    def vivaldi_command(self):
+    def command(self, setting):
+        """The command line of a browser, or None if it cannot be used."""
         try:
-            return Command(self.app.config["vivaldi_command"])
+            return Command(self.app.config[setting])
         except UserError:
             return None
 
@@ -555,44 +576,57 @@ class Worker(threading.Thread):
     def stop_wireproxy(self):
         self.wireproxy.stop()
 
-    def start_vivaldi(self):
-        self.vivaldi.start(self.app.config["vivaldi_command"])
-
-    def stop_vivaldi(self):
-        command = self.vivaldi_command()
-        self.vivaldi.stop(command and command.profile)
-
-    def start_both(self):
-        proxy = Command(self.app.config["vivaldi_command"]).proxy
+    def start_browser(self, setting):
+        """Starts wireproxy too if needed, and waits until it answers."""
+        browser, text = self.browsers[setting], self.app.config[setting]
+        command = Command(text)
         self.start_wireproxy()
         deadline = time.monotonic() + PROXY_WAIT_S
-        while proxy:                       # unknown with a PAC file: don't wait
+        while command.proxy:               # unknown with a PAC file: don't wait
             if not self.wireproxy.running():
                 return                     # refresh() tells why
             try:
-                socket.create_connection(proxy, timeout=0.5).close()
+                socket.create_connection(command.proxy, timeout=0.5).close()
                 break
             except OSError:
                 if time.monotonic() > deadline:
+                    host, port = command.proxy
                     raise UserError(
-                        f"wireproxy does not answer on {proxy[0]}:{proxy[1]}, so Vivaldi was not "
+                        f"wireproxy does not answer on {host}:{port}, so {browser.name} was not "
                         "started. Check that this address matches BindAddress in the "
                         "wireproxy configuration.") from None
                 time.sleep(0.2)
-        self.start_vivaldi()
+        browser.start(text)
+        if command.webrtc_exposed and setting not in self.warned:
+            self.warned.add(setting)
+            self.app.notify(f"{browser.name} can reveal your real IP address through WebRTC. Add "
+                            "this to its command line in Settings:\n"
+                            "--webrtc-ip-handling-policy=disable_non_proxied_udp")
 
-    def stop_both(self):
+    def stop_browser(self, setting):
+        command = self.command(setting)
+        self.browsers[setting].stop(command and command.profile)
+
+    def stop_all(self):
         self.refresh()
-        if self.tunnelled or not self.vivaldi_command():
-            self.stop_vivaldi()            # opened without the tunnel: not ours
+        still_open = []
+        for setting, browser in self.browsers.items():
+            # Opened without the tunnel: not ours, leave it open
+            if browser.tunnelled or (browser.on and not self.command(setting)):
+                try:
+                    self.stop_browser(setting)
+                except UserError as exc:
+                    still_open.append(str(exc))
+        if still_open:                     # it still needs wireproxy
+            raise UserError("\n".join(still_open))
         self.stop_wireproxy()
 
     def quit(self):
-        self.stop_both()                   # Vivaldi still open: don't quit
+        self.stop_all()                    # a browser still open: don't quit
         self.app.call(self.app.close)
 
     def quit_for_update(self):
-        self.stop_wireproxy()              # Vivaldi stays open meanwhile
+        self.stop_wireproxy()              # the browsers stay open meanwhile
         self.app.call(self.app.close)
 
 
@@ -637,12 +671,19 @@ class Tray(threading.Thread):
             win32api.GetSystemMetrics(win32con.SM_CXSMICON),
             win32api.GetSystemMetrics(win32con.SM_CYSMICON), win32con.LR_LOADFROMFILE)
 
+    def browsers(self):
+        """The browsers to show: those with a command line, or open."""
+        return {setting: browser for setting, browser in self.app.worker.browsers.items()
+                if self.app.config[setting].strip() or browser.on}
+
     def data(self):
         worker = self.app.worker
-        vivaldi = ("running" if worker.tunnelled else
-                   "open without the tunnel" if worker.vivaldi_on else "stopped")
-        tip = (f"{APP_NAME}\nwireproxy: {'running' if worker.wireproxy_on else 'stopped'}"
-               f"\nVivaldi: {vivaldi}")
+        lines = [APP_NAME, f"wireproxy: {'running' if worker.wireproxy_on else 'stopped'}"]
+        for browser in self.browsers().values():
+            state = ("running" if browser.tunnelled else
+                     "open without the tunnel" if browser.on else "stopped")
+            lines.append(f"{browser.name}: {state}")
+        tip = "\n".join(lines)
         return (self.hwnd, self.ID,
                 win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP,
                 self.WM_TRAY, self.icons[worker.wireproxy_on], tip)
@@ -692,17 +733,17 @@ class Tray(threading.Thread):
         """[(text, action, ticked)], None for a separator."""
         app, worker = self.app, self.app.worker
 
-        def action(name):
-            return lambda: worker.do(name)
+        def action(*name):
+            return lambda: worker.do(*name)
 
-        def toggle(name, label, on):
-            return (f"{'Stop' if on else 'Start'} {label}",
-                    action(f"{'stop' if on else 'start'}_{name}"), False)
+        def toggle(label, on, *target):
+            verb = "Stop" if on else "Start"
+            return f"{verb} {label}", action(f"{verb.lower()}_{target[0]}", *target[1:]), False
         return [
-            toggle("both", "wireproxy and Vivaldi", worker.wireproxy_on and worker.tunnelled),
-            None,
-            toggle("wireproxy", "wireproxy", worker.wireproxy_on),
-            toggle("vivaldi", "Vivaldi", worker.vivaldi_on),
+            *(toggle(browser.name, browser.on, "browser", setting)
+              for setting, browser in self.browsers().items()),
+            toggle("wireproxy", worker.wireproxy_on, "wireproxy"),
+            ("Stop everything", action("stop_all"), False),
             None,
             ("Settings...", lambda: app.call(app.show_settings), False),
             ("Open wireproxy log", app.open_log, False),
@@ -768,8 +809,11 @@ class SettingsWindow:
         ("wireproxy_command", "wireproxy command line",
          "Without -d (daemon mode): Wireproxy UI already runs it in the background."),
         ("vivaldi_command", "Vivaldi command line",
-         "--proxy-server must match BindAddress in the wireproxy configuration. Without "
-         "--user-data-dir, your main profile is used: close Vivaldi before starting it here."),
+         "--webrtc-ip-handling-policy=disable_non_proxied_udp stops WebRTC from revealing "
+         "your real IP address."),
+        ("edge_command", "Edge command line",
+         "Edge ignores that option, so web pages can find your real IP address through "
+         "WebRTC. Use Vivaldi when it must stay hidden."),
     )
 
     def __init__(self, app):
@@ -786,7 +830,7 @@ class SettingsWindow:
         for key, label, hint in self.FIELDS:
             row = frame.grid_size()[1]
             ttk.Label(frame, text=label, font=("Segoe UI", 10, "bold")).grid(row=row, sticky="w")
-            text = tk.Text(frame, height=4, width=78, wrap="word", font=("Consolas", 10),
+            text = tk.Text(frame, height=3, width=78, wrap="word", font=("Consolas", 10),
                            undo=True, padx=6, pady=4)
             text.insert("1.0", app.config[key])
             text.edit_reset()
@@ -794,11 +838,13 @@ class SettingsWindow:
             text.grid(row=row + 1, sticky="nsew", pady=(4, 2))
             frame.rowconfigure(row + 1, weight=1)
             ttk.Label(frame, text=hint, foreground="#555", wraplength=560).grid(
-                row=row + 2, sticky="w", pady=(0, 14))
+                row=row + 2, sticky="w", pady=(0, 10))
             self.texts[key] = text
         ttk.Label(frame, foreground="#555", wraplength=560, text=(
-            "Variables such as %LOCALAPPDATA% are allowed. Changes apply the next time "
-            "each program starts.")).grid(sticky="w", pady=(0, 14))
+            "--proxy-server must match BindAddress in the wireproxy configuration. "
+            "--user-data-dir gives the tunnel its own profile: without it, close the browser "
+            "before you start it here. Leave a browser's command line empty to hide it. "
+            "Changes apply the next time each program starts.")).grid(sticky="w", pady=(0, 14))
         buttons = ttk.Frame(frame)
         buttons.grid(sticky="e")
         ttk.Button(buttons, text="Save", command=self.save).grid(row=0, column=0, padx=8)
@@ -828,18 +874,24 @@ class SettingsWindow:
     @staticmethod
     def problems(values):
         found = []
-        for key, name in (("wireproxy_command", "wireproxy"), ("vivaldi_command", "Vivaldi")):
+        for key, name in {"wireproxy_command": "wireproxy", **BROWSERS}.items():
+            if key in BROWSERS and not values[key]:
+                continue                       # not used
             try:
                 command = Command(values[key])
             except UserError as exc:
                 found.append(f"{name}: {exc}")
                 continue
-            if name == "wireproxy" and {"-d", "--daemon"} & set(command.args):
-                found.append("wireproxy: with -d, Wireproxy UI cannot stop it.")
-            if name == "Vivaldi" and not (command.option("proxy-server")
-                                          or command.option("proxy-pac-url")):
-                found.append("Vivaldi: there is no --proxy-server=..., so it will not "
+            if key == "wireproxy_command":
+                if {"-d", "--daemon"} & set(command.args):
+                    found.append("wireproxy: with -d, Wireproxy UI cannot stop it.")
+                continue
+            if not (command.option("proxy-server") or command.option("proxy-pac-url")):
+                found.append(f"{name}: there is no --proxy-server=..., so it will not "
                              "use the tunnel.")
+            if command.webrtc_exposed:
+                found.append(f"{name}: without --webrtc-ip-handling-policy="
+                             "disable_non_proxied_udp, web pages can find your real IP address.")
         return found
 
     def save(self):
@@ -984,9 +1036,9 @@ def main():
 
 
 # --------------------------------------------------------------------------
-# Smoke test: the real app with a stand-in for wireproxy and a real browser
+# Smoke test: the real app with a stand-in for wireproxy and real browsers
 # --------------------------------------------------------------------------
-def smoketest(python, browser):
+def smoketest(python, browser, edge):
     """Exit code 0 = OK; otherwise see smoketest-errors.txt."""
     global PATHS
     import tempfile
@@ -999,7 +1051,10 @@ def smoketest(python, browser):
         "wireproxy_command": f'"{python}" "{fake}" 25399',
         "vivaldi_command": f'"{browser}" --proxy-server="socks5://127.0.0.1:25399" '
                            f'--user-data-dir="{profile}" --no-first-run '
+                           "--webrtc-ip-handling-policy=disable_non_proxied_udp "
                            "--no-default-browser-check about:blank",
+        "edge_command": f'"{edge}" --proxy-server="socks5://127.0.0.1:25399" '
+                        f'--user-data-dir="{folder}\\edge" --no-first-run about:blank',
     }
     save_config(good)
     open(PATHS.resume, "w").close()            # as after an update
@@ -1015,6 +1070,7 @@ def smoketest(python, browser):
     set_dpi_awareness()
     app = App(smoke=True)
     worker = app.worker
+    vivaldi, edge_browser = worker.browsers.values()
 
     def wait(what, condition, seconds=30):
         deadline = time.monotonic() + seconds
@@ -1023,8 +1079,8 @@ def smoketest(python, browser):
                 raise RuntimeError(f"timeout: {what}; notifications: {app.notifications}")
             time.sleep(0.1)
 
-    def is_state(wireproxy, vivaldi):
-        return lambda: (worker.wireproxy_on, worker.vivaldi_on) == (wireproxy, vivaldi)
+    def is_state(wireproxy, browser_on):
+        return lambda: (worker.wireproxy_on, vivaldi.on) == (wireproxy, browser_on)
 
     def in_tk(function):
         done, box = threading.Event(), []
@@ -1048,55 +1104,87 @@ def smoketest(python, browser):
         main = good["vivaldi_command"].replace(f'--user-data-dir="{profile}" ', "")
         prepare(Command(main).profile)
         app.config = dict(good, vivaldi_command=main)
-        worker.do("start_both")
-        wait("main profile in the tunnel", lambda: worker.wireproxy_on and worker.tunnelled)
-        wait("browser window", lambda: worker.vivaldi._windows())
-        worker.do("stop_both")
+        worker.do("start_browser", "vivaldi_command")
+        wait("main profile in the tunnel", lambda: worker.wireproxy_on and vivaldi.tunnelled)
+        wait("browser window", lambda: vivaldi._windows())
+        worker.do("stop_all")
         wait("main profile stopped", is_state(False, False))
         if app.notifications:
             raise RuntimeError(f"unexpected notifications: {app.notifications}")
         subprocess.Popen([browser, "--no-first-run", "about:blank"])
-        wait("browser opened outside", lambda: worker.vivaldi_on and not worker.tunnelled)
-        wait("browser window", lambda: worker.vivaldi._windows())
-        worker.do("start_both")
+        wait("browser opened outside", lambda: vivaldi.on and not vivaldi.tunnelled)
+        wait("browser window", lambda: vivaldi._windows())
+        worker.do("start_browser", "vivaldi_command")
         wait("warning", lambda: any("already open" in n for n in app.notifications))
-        worker.do("stop_both")
+        worker.do("stop_all")
         wait("only wireproxy stopped", is_state(False, True))
-        worker.do("stop_vivaldi")
+        worker.do("stop_browser", "vivaldi_command")
         wait("browser stopped", is_state(False, False))
+
+    def both_browsers():
+        worker.do("start_browser", "vivaldi_command")
+        worker.do("start_browser", "edge_command")
+        wait("both browsers in the tunnel", lambda: vivaldi.tunnelled and edge_browser.tunnelled)
+        wait("green tunnel on Edge's icon", lambda: edge_browser._windows() and all(
+            win32gui.SendMessage(hwnd, win32con.WM_GETICON, win32con.ICON_BIG, 0)
+            == edge_browser.icons.get(win32con.ICON_BIG) for hwnd in edge_browser._windows()))
+        time.sleep(3)
+        screenshot([0, 40, 9999, 9999], "smoketest-desktop.png")
+        worker.do("stop_browser", "edge_command")
+        wait("only Edge stopped", lambda: not edge_browser.on and vivaldi.tunnelled)
+        worker.do("start_browser", "edge_command")
+        wait("Edge again", lambda: edge_browser.tunnelled and edge_browser._windows())
+        worker.do("stop_all")
+        wait("everything stopped", lambda: not (
+            vivaldi.on or edge_browser.on or worker.wireproxy_on), 45)
+        if app.notifications:
+            raise RuntimeError(f"unexpected notifications: {app.notifications}")
 
     def scenario():
         wait("resume after an update", is_state(True, False))
-        worker.do("stop_both")
+        worker.do("stop_all")
         wait("stop wireproxy", is_state(False, False))
 
-        worker.do("start_both")
+        worker.do("start_browser", "vivaldi_command")
         wait("start both", is_state(True, True))
-        wait("browser profile found", lambda: Vivaldi._owner_of(profile) == worker.vivaldi.pid)
-        wait("browser window", lambda: worker.vivaldi._windows())
+        wait("browser profile found", lambda: Browser._owner_of(profile) == vivaldi.pid)
+        wait("browser window", lambda: vivaldi._windows())
         with open(PATHS.wireproxy_log) as f:
             if "listening" not in f.read():
                 raise RuntimeError("wireproxy's output is not in the log")
-        wait("green tunnel on the browser's icon", lambda: worker.vivaldi.icons and all(
+        wait("green tunnel on the browser's icon", lambda: vivaldi.icons and all(
             win32gui.SendMessage(hwnd, win32con.WM_GETICON, win32con.ICON_BIG, 0)
-            == worker.vivaldi.icons[win32con.ICON_BIG] for hwnd in worker.vivaldi._windows()))
-        if not Vivaldi().running(profile):     # as after a restart of this app
+            == vivaldi.icons[win32con.ICON_BIG] for hwnd in vivaldi._windows()))
+        if not Browser("new").running(profile):     # as after a restart of this app
             raise RuntimeError("a new instance does not find the browser")
-        worker.do("stop_both")
+        worker.do("stop_all")
         wait("stop both", is_state(False, False))
-        if Vivaldi._owner_of(profile):
+        if Browser._owner_of(profile):
             raise RuntimeError("the browser is still running")
         if app.notifications:
             raise RuntimeError(f"unexpected notifications: {app.notifications}")
 
+        both_browsers()
         if os.environ.get("CI"):               # not with a developer's own browser
             main_profile()
 
+        # Without the WebRTC option: one warning
+        app.notifications.clear()
+        app.config = dict(good, vivaldi_command=good["vivaldi_command"].replace("--webrtc", "--x"))
+        for _ in range(2):
+            worker.do("start_browser", "vivaldi_command")
+            wait("start without the WebRTC option", is_state(True, True))
+            wait("browser window", lambda: vivaldi._windows())
+            worker.do("stop_all")
+            wait("stop again", is_state(False, False))
+        if len(app.notifications) != 1 or "WebRTC" not in app.notifications[0]:
+            raise RuntimeError(f"wrong WebRTC warning: {app.notifications}")
+
         # wireproxy fails: Vivaldi must not start, and the reason is shown
         app.config = dict(good, wireproxy_command=f'"{python}" "{fake}" fail')
-        worker.do("start_both")
+        worker.do("start_browser", "vivaldi_command")
         wait("failure shown", lambda: any("bad configuration" in n for n in app.notifications))
-        if worker.vivaldi_on:
+        if vivaldi.on:
             raise RuntimeError("Vivaldi started without the tunnel")
         app.config = dict(good, wireproxy_command="C:\\no such\\wireproxy.exe -c x")
         worker.do("start_wireproxy")
@@ -1116,35 +1204,43 @@ def smoketest(python, browser):
         if load_config()["wireproxy_command"] != good["wireproxy_command"] + " --extra":
             raise RuntimeError(f"wrong settings saved: {load_config()}")
         if len(SettingsWindow.problems({"wireproxy_command": f'"{python}" -d',
-                                        "vivaldi_command": f'"{browser}"'})) != 2:
+                                        "vivaldi_command": f'"{browser}"',
+                                        "edge_command": ""})) != 3:
             raise RuntimeError("wrong settings are not reported")
 
-        if len(app.tray.menu_items()) != 11 or not app.tray.is_alive():
+        labels = [item[0] for item in app.tray.menu_items() if item]
+        if labels[:4] != ["Start Vivaldi", "Start Edge", "Start wireproxy", "Stop everything"]:
+            raise RuntimeError(f"wrong menu: {labels}")
+        app.config = dict(good, edge_command="")
+        if any("Edge" in item[0] for item in app.tray.menu_items() if item):
+            raise RuntimeError("Edge is in the menu without a command line")
+        if not app.tray.is_alive():
             raise RuntimeError("the tray icon is not working")
 
         # Update while everything runs: only wireproxy stops
         app.config = good
-        worker.do("start_both")
+        worker.do("start_browser", "vivaldi_command")
         wait("start again", is_state(True, True))
-        wait("browser window", lambda: worker.vivaldi._windows())
-        pid = worker.vivaldi.pid
+        wait("browser window", lambda: vivaldi._windows())
+        pid = vivaldi.pid
         app.quit_for_update()
         app.tray.join(20)
-        if worker.wireproxy.running() or not worker.vivaldi.running(profile):
+        if worker.wireproxy.running() or not vivaldi.running(profile):
             raise RuntimeError("wrong state after quitting for an update")
         if not App.take_resume():
             raise RuntimeError("wireproxy would not restart after the update")
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
                        capture_output=True, check=False)
 
-    def screenshot(box):
+    def screenshot(box, name="smoketest-settings.png"):
         try:
             from PIL import ImageGrab          # not in the .exe
         except ImportError:
             return
         x, y, width, height = box
-        ImageGrab.grab((x, y - 40, x + width, y + height)).save(
-            os.path.join(here, "smoketest-settings.png"))
+        image = ImageGrab.grab()
+        image.crop((x, y - 40, min(x + width, image.width), min(y + height, image.height))).save(
+            os.path.join(here, name))
 
     def run():
         try:
@@ -1169,9 +1265,9 @@ def smoketest(python, browser):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--smoketest"]:       # --smoketest <python.exe> <browser.exe>
+    if sys.argv[1:2] == ["--smoketest"]:       # --smoketest <python> <vivaldi> <edge>
         try:
-            code = smoketest(*sys.argv[2:4])
+            code = smoketest(*sys.argv[2:5])
         except Exception:
             with open("smoketest-errors.txt", "w", encoding="utf-8") as errors:
                 errors.write(traceback.format_exc())

@@ -1,25 +1,25 @@
 # Wireproxy UI
 
 A Windows tray app that starts and stops
-[wireproxy](https://github.com/windtf/wireproxy) and Vivaldi, to browse
+[wireproxy](https://github.com/windtf/wireproxy), Vivaldi and Edge, to browse
 through a WireGuard VPN without a network adapter or admin rights.
 
 ![icon](docs/icon_preview.png)
 
 wireproxy connects to your WireGuard server and offers the connection as a
-local SOCKS5 proxy. Vivaldi is started with a command line that uses this
+local SOCKS5 proxy. The browsers are started with command lines that use this
 proxy. The rest of the PC keeps its normal connection.
 
 ## Features
 
 - **Tray icon**: green while wireproxy runs, grey otherwise. Click it for the
   menu.
-- **Start and stop** wireproxy and Vivaldi, together or separately. Starting
-  both waits until wireproxy accepts connections, then opens Vivaldi. If
-  wireproxy fails, Vivaldi does not start.
-- **Recognisable Vivaldi**: the Vivaldi that uses the tunnel has a small green
+- **Start and stop** Vivaldi, Edge and wireproxy separately, or stop everything
+  at once. Starting a browser starts wireproxy first if needed, and waits until
+  it accepts connections. If wireproxy fails, the browser does not start.
+- **Recognisable browsers**: a browser that uses the tunnel has a small green
   tunnel on its taskbar icon, so you can tell it from your normal one.
-- **Configurable command lines** for both programs.
+- **Configurable command lines** for all programs.
 - **No console window**: wireproxy's output goes to a log file, one click away
   in the menu. A notification tells you if wireproxy stops by itself.
 - **Nothing left behind**: wireproxy stops with this app, even if the app
@@ -38,9 +38,10 @@ proxy. The rest of the PC keeps its normal connection.
    BindAddress = 127.0.0.1:25344
    ```
 
-3. Start Wireproxy UI. The settings window opens the first time. Check both
-   command lines, then save.
-4. Click the tray icon and choose **Start wireproxy and Vivaldi**.
+3. Start Wireproxy UI. The settings window opens the first time. Check the
+   command lines, then save. Empty the line of a browser that you do not use:
+   this hides it from the menu.
+4. Click the tray icon and choose **Start Vivaldi** or **Start Edge**.
 
 ## Settings
 
@@ -50,32 +51,53 @@ The default command lines are:
 
 ```
 "C:\vpn\wireproxy.exe" -c "C:\vpn\wireproxy.conf"
-"%LOCALAPPDATA%\Vivaldi\Application\vivaldi.exe" --proxy-server="socks5://127.0.0.1:25344" --user-data-dir="%LOCALAPPDATA%\Vivaldi-VPN"
+"%LOCALAPPDATA%\Vivaldi\Application\vivaldi.exe" --proxy-server="socks5://127.0.0.1:25344" --user-data-dir="%LOCALAPPDATA%\Vivaldi-VPN" --webrtc-ip-handling-policy=disable_non_proxied_udp
+"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" --proxy-server="socks5://127.0.0.1:25344" --user-data-dir="%LOCALAPPDATA%\Edge-VPN"
 ```
 
 - Put paths that contain spaces in double quotes.
 - Relative paths are relative to the folder of the program being started.
 - Do not use wireproxy's `-d` (daemon) option: the app could not stop it.
 - `--proxy-server` must match `BindAddress` in `wireproxy.conf`.
-- `--user-data-dir` gives the tunnel its own Vivaldi profile, so your normal
-  Vivaldi can stay open outside the tunnel. Remove it to use your main profile.
-  In that case, close Vivaldi before you start it from the app: a Vivaldi that
-  is already open ignores the proxy, and the app then warns you.
+- `--user-data-dir` gives the tunnel its own browser profile, so your normal
+  browser can stay open outside the tunnel. Remove it to use your main profile.
+  In that case, close the browser before you start it from the app: a browser
+  that is already open ignores the proxy, and the app then warns you.
+- If the browser has several profiles in this folder, choose one with
+  `--profile-directory="Profile 1"`. `edge://version` or `vivaldi://about`
+  shows the name of the folder.
 - To tunnel only some sites, use `--proxy-pac-url` instead of `--proxy-server`.
 
-Any Chromium browser (Chrome, Edge, Brave...) works in place of Vivaldi.
+Any other Chromium browser (Chrome, Brave...) works in place of Vivaldi. The
+menu then still says "Vivaldi".
+
+### WebRTC can reveal your real IP address
+
+WebRTC, used for calls in web pages, sends data over UDP. This bypasses the
+proxy, so any web page can find your real IP address.
+
+- **Vivaldi**: `--webrtc-ip-handling-policy=disable_non_proxied_udp` prevents
+  this. Calls may work less well. If your saved command line does not have this
+  option, the app warns you: add it in the settings.
+- **Edge** ignores this option, so **your real IP address is not hidden**. On a
+  computer managed by a company, `edge://policy` may show a
+  `WebRtcLocalhostIpHandling` policy that sets how Edge behaves.
+
+Use Vivaldi when your address must stay hidden. You can check with
+[ipleak.net](https://ipleak.net).
 
 Settings and logs are in `%APPDATA%\WireproxyUI`.
 
 ## Good to know
 
-- Stopping Vivaldi closes its windows as if you had clicked their X. If it
+- Stopping a browser closes its windows as if you had clicked their X. If it
   asks for a confirmation, answer it: the app never forces it to close.
   Vivaldi does ask by default: search for "exit confirmation" in its settings
   to turn this off.
-- The tray icon's tooltip says when Vivaldi is open without the tunnel. **Quit**
-  leaves such a Vivaldi open.
-- **Quit** stops wireproxy, and Vivaldi if it uses the tunnel. If Vivaldi stays open, the app does not quit.
+- The tray icon's tooltip says when a browser is open without the tunnel.
+  **Stop everything** and **Quit** leave such a browser open.
+- **Quit** stops wireproxy and the browsers that use the tunnel. If one of them
+  stays open, the app does not quit.
 - "Running" means that the wireproxy program is running. It does not prove
   that the WireGuard server answers: see the log if pages do not load.
 
@@ -97,7 +119,7 @@ wait.
 
 Installing downloads the installer, checks it against the `SHA256SUMS.txt`
 file published with the release, installs it with your previous choices and
-restarts Wireproxy UI. Vivaldi stays open meanwhile. wireproxy stops for a few
+restarts Wireproxy UI. The browsers stay open meanwhile. wireproxy stops for a few
 seconds and starts again if it was running. The portable version opens the
 release page instead.
 
@@ -116,7 +138,7 @@ pythonw wireproxy_ui.py
 ## Build and release
 
 GitHub Actions builds the exe and the installer on every push to `main`, and
-tests the exe with a stand-in for wireproxy and the real Vivaldi. To release,
+tests the exe with a stand-in for wireproxy and the real Vivaldi and Edge. To release,
 publish a release on GitHub with a new tag such as `v1.0.0`, or push the tag.
 The build attaches the files and the release notes are written from the commit
 history.

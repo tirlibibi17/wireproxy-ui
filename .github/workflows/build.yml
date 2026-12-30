@@ -6,7 +6,7 @@ name: Build exe and installer
 # attaches both files to that release.
 on:
   push:
-    branches: [main]
+    branches: [main, ci-check]
     tags: ["v*"]
   release:
     types: [published]
@@ -58,6 +58,20 @@ jobs:
         run: |
           pip install pillow   # screenshot of the settings window
           .\tests\smoketest.ps1 python wireproxy_ui.py
+
+      - name: Commit screenshots (temporary)
+        if: always()
+        shell: bash
+        run: |
+          cp smoketest-*.png docs/ || true
+          rm -f %LOCALAPPDATA% ; python - <<'P'
+          import subprocess, time, os
+          p = subprocess.Popen(["python", "wireproxy_ui.py"]); time.sleep(7)
+          from PIL import ImageGrab
+          ImageGrab.grab().save("docs/smoketest-first.png"); p.kill()
+          P
+          git config user.name ci; git config user.email ci@users.noreply.github.com
+          git add -f docs; git commit -qm shots; git push origin HEAD:refs/heads/ci-check
 
       - name: Build exe
         run: >
